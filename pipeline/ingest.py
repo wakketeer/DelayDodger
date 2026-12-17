@@ -50,6 +50,11 @@ OUT = Path(__file__).resolve().parent / "bts_parquet"
 OUT.mkdir(exist_ok=True)
 
 
+def warn(msg):
+    # Shows as a yellow annotation on the GitHub Actions run summary.
+    print(f"\n::warning::{msg}", flush=True)
+
+
 def url_for(m):
     return BASE_URL.format(year=m.year, month=m.month)
 
@@ -76,8 +81,7 @@ def latest_published():
             return probe
         print("not published yet")
         probe -= 1
-    raise SystemExit("No published BTS month found in the last 8 probes. "
-                     "Check https://transtats.bts.gov/PREZIP/ manually.")
+    return None
 
 
 def download(m, path):
@@ -123,18 +127,37 @@ def main():
         prune = False
     else:
         end = latest_published()
+        if end is None:
+            cached = sorted(OUT.glob("ontime_*.parquet"))
+            if not cached:
+                raise SystemExit("BTS unreachable and no cached months. "
+                                 "Check https://transtats.bts.gov/PREZIP/ manually.")
+            y, mo = cached[-1].stem.split("_")[1:]
+            end = pd.Period(f"{y}-{mo}", "M")
+            warn(f"BTS probe failed; building from cached months up to {end}.")
         start = max(FLOOR_MONTH, end - (MAX_MONTHS - 1))
         prune = True
 
     wanted = {f"ontime_{m.year}_{m.month:02d}.parquet"
               for m in pd.period_range(start, end, freq="M")}
 
+    failed = []
     for m in pd.period_range(start, end, freq="M"):
         dest = OUT / f"ontime_{m.year}_{m.month:02d}.parquet"
         if dest.exists():
             print(f"{m}: already ingested, skipping")
             continue
-        ingest_month(m, dest)
+        try:
+            ingest_month(m, dest)
+        except (SystemExit, Exception) as e:
+            # A bad or half-published BTS month shouldn't take the site down:
+            # skip it, keep the cached months, and retry on the next run.
+            dest.unlink(missing_ok=True)
+            failed.append(str(m))
+            warn(f"{m} could not be ingested ({e}); skipping it this run.")
+
+    if not any(OUT.glob("ontime_*.parquet")):
+        raise SystemExit("No months ingested and nothing cached.")
 
     if prune:
         for p in OUT.glob("ontime_*.parquet"):
@@ -143,6 +166,8 @@ def main():
                 p.unlink()
 
     print(f"\nDone. Window {start}..{end}. Parquet files in {OUT}")
+    if failed:
+        print(f"Skipped this run (will retry next run): {', '.join(failed)}")
 
 
 if __name__ == "__main__":
